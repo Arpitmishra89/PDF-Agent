@@ -45,10 +45,26 @@ client = OpenAI(
 )
 
 # =========================
-# PDF LOADING
+# PDF LOADING & CLEANING
 # =========================
 
+def clean_extracted_text(text: str) -> str:
+    """Fix common PDF extraction artifacts like split hyphens and excessive newlines."""
+    # Fix hyphenated line breaks (e.g. 'asynchro-\nnous' -> 'asynchronous')
+    text = re.sub(r'(\w+)-\n(\w+)', r'\1\2', text)
+    # Collapse 3+ consecutive newlines into double newlines
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    # Replace non-breaking spaces and irregular whitespace
+    text = text.replace('\xa0', ' ')
+    return text.strip()
+
+
 def load_pdf(file):
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        from PyPDF2 import PdfReader
+
     reader = PdfReader(file)
     documents = []
 
@@ -56,13 +72,15 @@ def load_pdf(file):
         try:
             text = page.extract_text()
             if text:
-                documents.append(
-                    Document(
-                        page_content=text,
-                        metadata={"page": page_num}
+                cleaned = clean_extracted_text(text)
+                if cleaned:
+                    documents.append(
+                        Document(
+                            page_content=cleaned,
+                            metadata={"page": page_num}
+                        )
                     )
-                )
-        except:
+        except Exception:
             continue
 
     return documents
@@ -74,8 +92,8 @@ def load_pdf(file):
 
 def chunk_documents(documents):
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=800,
-        chunk_overlap=150
+        chunk_size=1000,
+        chunk_overlap=200
     )
 
     chunks = []
@@ -238,16 +256,17 @@ def process_pdf(file):
     documents = load_pdf(file)
 
     if not documents:
-        st.error("This PDF appears to be scanned or empty.")
+        st.error("⚠️ This PDF appears to be an image-only scan or contains no extractable text.")
         st.stop()
 
     chunks = chunk_documents(documents)
 
     if not chunks:
-        st.error("No text chunks could be created.")
+        st.error("⚠️ No text chunks could be extracted from this document.")
         st.stop()
 
-    return create_faiss_index(chunks)
+    vectorstore = create_faiss_index(chunks)
+    return vectorstore, len(documents), len(chunks)
 
 
 # =========================
@@ -261,13 +280,41 @@ if "messages" not in st.session_state:
 if "current_file" not in st.session_state:
     st.session_state.current_file = None
 
+uploaded_file = st.file_uploader("Upload a PDF", type=["pdf"])
+
 with st.sidebar:
-    st.header("⚙️ Options")
+    st.header("📄 PDF Agent")
+    st.caption("Grounded document question-answering powered by RAG.")
+
+    if uploaded_file and "doc_info" in st.session_state:
+        st.markdown("---")
+        st.subheader("📊 Document Info")
+        display_name = (
+            f"{uploaded_file.name[:24]}..."
+            if len(uploaded_file.name) > 27
+            else uploaded_file.name
+        )
+        st.markdown(f"- **File:** `{display_name}`")
+        st.markdown(f"- **Pages:** `{st.session_state.doc_info['pages']}`")
+        st.markdown(f"- **Chunks:** `{st.session_state.doc_info['chunks']}`")
+
+    st.markdown("---")
+    if st.session_state.messages:
+        chat_export = "\n\n".join([
+            f"### {m['role'].upper()}\n{m['content']}"
+            for m in st.session_state.messages
+        ])
+        st.download_button(
+            label="📥 Export Chat History",
+            data=chat_export,
+            file_name=f"chat_history_{st.session_state.current_file or 'document'}.md",
+            mime="text/markdown",
+            use_container_width=True
+        )
+
     if st.button("🗑️ Clear Chat History", use_container_width=True):
         st.session_state.messages = []
         st.rerun()
-
-uploaded_file = st.file_uploader("Upload a PDF", type=["pdf"])
 
 if uploaded_file:
     # Reset conversation when a new file is uploaded
@@ -276,7 +323,8 @@ if uploaded_file:
         st.session_state.messages = []
 
     with st.spinner("Processing PDF..."):
-        vectorstore = process_pdf(uploaded_file)
+        vectorstore, total_pages, total_chunks = process_pdf(uploaded_file)
+        st.session_state.doc_info = {"pages": total_pages, "chunks": total_chunks}
 
     # Temporary toast notification that automatically disappears after a few seconds
     if st.session_state.get("toast_shown_for") != uploaded_file.name:
@@ -288,8 +336,26 @@ if uploaded_file:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
 
+    # Quick starter buttons if conversation is empty
+    active_prompt = None
+    if not st.session_state.messages:
+        st.markdown("##### 💡 Suggested Questions")
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            if st.button("📌 Summarize Document", use_container_width=True):
+                active_prompt = "Provide a comprehensive summary of this document."
+        with col2:
+            if st.button("🎯 Key Takeaways", use_container_width=True):
+                active_prompt = "What are the key concepts and main takeaways from this document?"
+        with col3:
+            if st.button("❓ Main Topics", use_container_width=True):
+                active_prompt = "What are the most important topics covered in this document?"
+
     # User chat input
-    if prompt := st.chat_input("Ask a question about the document..."):
+    user_input = st.chat_input("Ask a question about the document...")
+    prompt = active_prompt or user_input
+
+    if prompt:
         # Display user message in chat
         with st.chat_message("user"):
             st.markdown(prompt)
